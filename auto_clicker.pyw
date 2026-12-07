@@ -18,13 +18,14 @@ from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, simpledialog
 
 
 APP_NAME = "Auto Clicker"
 BASE_DIR = Path(__file__).resolve().parent
 SAMPLES_FILE = BASE_DIR / "samples.csv"
 CONFIG_FILE = BASE_DIR / "config.json"
+SCRIPT_FILE = BASE_DIR / "script.json"
 FONT = "Microsoft YaHei UI"
 
 # ---------------------------------------------------------------------------
@@ -146,6 +147,174 @@ def send_click(button: str, click_type: str) -> None:
             time.sleep(0.055)
 
 
+class ScriptStopped(Exception):
+    """Raised internally when a script run is stopped by the user."""
+
+
+# ---------------------------------------------------------------------------
+# Script action primitives
+# ---------------------------------------------------------------------------
+
+user32.keybd_event.argtypes = [
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t,
+]
+user32.keybd_event.restype = None
+
+
+SPECIAL_KEY_VKS = {
+    "enter": 0x0D, "return": 0x0D, "esc": 0x1B, "escape": 0x1B,
+    "space": 0x20, "tab": 0x09, "backspace": 0x08,
+    "delete": 0x2E, "home": 0x24, "end": 0x23,
+    "pageup": 0x21, "pagedown": 0x22,
+    "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+}
+
+
+def key_name_to_vk(name: str) -> int:
+    value = name.strip().lower()
+    if not value:
+        raise ValueError("按键不能为空")
+    if value.startswith("f") and value[1:].isdigit():
+        return 0x70 + int(value[1:])
+    if value in SPECIAL_KEY_VKS:
+        return SPECIAL_KEY_VKS[value]
+    if len(value) == 1:
+        if "a" <= value <= "z":
+            return ord(value.upper())
+        if "0" <= value <= "9":
+            return ord(value)
+    raise ValueError(f"不支持的按键：{name}")
+
+
+def send_key(key_name: str) -> None:
+    virtual_key = key_name_to_vk(key_name)
+    user32.keybd_event(virtual_key, 0, 0, 0)
+    time.sleep(0.012)
+    user32.keybd_event(virtual_key, 0, 0x0002, 0)
+
+
+def smooth_move(x1: int, y1: int, x2: int, y2: int,
+                duration_ms: int, stop_event: threading.Event) -> None:
+    duration = max(0, duration_ms) / 1000.0
+    steps = max(1, int(duration / 0.008))
+    for index in range(steps + 1):
+        if stop_event.is_set():
+            raise ScriptStopped()
+        ratio = index / steps
+        x = int(x1 + (x2 - x1) * ratio)
+        y = int(y1 + (y2 - y1) * ratio)
+        user32.SetCursorPos(x, y)
+        if index < steps and stop_event.wait(duration / steps):
+            raise ScriptStopped()
+
+
+def smooth_drag(x1: int, y1: int, x2: int, y2: int,
+                duration_ms: int, button: str,
+                stop_event: threading.Event) -> None:
+    down, up = MOUSE_FLAGS[(button, "single")]
+    if stop_event.is_set():
+        raise ScriptStopped()
+    user32.SetCursorPos(x1, y1)
+    user32.mouse_event(down, 0, 0, 0, 0)
+    try:
+        smooth_move(x1, y1, x2, y2, duration_ms, stop_event)
+    finally:
+        if not stop_event.is_set():
+            user32.mouse_event(up, 0, 0, 0, 0)
+
+
+def execute_script_step(step: dict, stop_event: threading.Event) -> None:
+    kind = step["type"]
+    if kind == "key":
+        send_key(step["key"])
+    elif kind == "move":
+        smooth_move(
+            int(step["x1"]), int(step["y1"]), int(step["x2"]),
+            int(step["y2"]), int(step.get("duration_ms", 500)), stop_event,
+        )
+    elif kind == "drag":
+        smooth_drag(
+            int(step["x1"]), int(step["y1"]), int(step["x2"]),
+            int(step["y2"]), int(step.get("duration_ms", 500)),
+            step.get("button", "left"), stop_event,
+        )
+    elif kind == "click":
+        user32.SetCursorPos(int(step["x"]), int(step["y"]))
+        send_click(step.get("button", "left"), step.get("click_type", "single"))
+    else:
+        raise ValueError(f"未知脚本动作：{kind}")
+
+
+class ScriptEngine:
+    """Runs a simple list of keyboard / mouse script steps."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._last_completed = 0
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self, steps: list[dict]) -> bool:
+        if self.running or not steps:
+            return False
+        self._stop = threading.Event()
+        self._last_completed = 0
+        self._thread = threading.Thread(
+            target=self._run, args=(steps,), name="script-engine",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _run(self, steps: list[dict]) -> None:
+        try:
+            self._run_impl(steps)
+        except Exception as exc:
+            self.emit(("script", "finished", {
+                "step": self._last_completed,
+                "reason": f"错误：{exc}",
+            }))
+
+    def _run_impl(self, steps: list[dict]) -> None:
+        self.emit(("script", "started", len(steps)))
+        reason = "已完成"
+        try:
+            for index, step in enumerate(steps):
+                if self._stop.is_set():
+                    reason = "已停止"
+                    break
+                self._last_completed = index
+                self.emit(("script", "progress", index + 1))
+                try:
+                    execute_script_step(step, self._stop)
+                except ScriptStopped:
+                    reason = "已停止"
+                    break
+                except Exception as exc:
+                    reason = f"错误：{exc}"
+                    break
+                self._last_completed = index + 1
+
+                delay_ms = int(step.get("delay_ms", 100))
+                if delay_ms > 0 and self._stop.wait(delay_ms / 1000.0):
+                    reason = "已停止"
+                    break
+        except Exception as exc:
+            reason = f"错误：{exc}"
+        finally:
+            self.emit(("script", "finished", {
+                "step": self._last_completed,
+                "reason": reason,
+            }))
+
+
 # ---------------------------------------------------------------------------
 # Global hotkeys:
 #   start             F6 -> F10 -> Ctrl+Alt+A
@@ -169,6 +338,8 @@ VK_A = 0x41
 VK_S = 0x53
 VK_R = 0x52
 VK_T = 0x54
+VK_F12 = 0x7B
+VK_E = 0x45
 
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
@@ -212,6 +383,14 @@ HOTKEY_ALTERNATIVES = (
              MOD_CONTROL | MOD_ALT | MOD_NOREPEAT),
         ),
     ),
+    (
+        "run_script",
+        (
+            (HOTKEY_RECORD_DELAY + 2, "F12", VK_F12, MOD_NOREPEAT),
+            (HOTKEY_RECORD_DELAY + 3, "Ctrl+Alt+E", VK_E,
+             MOD_CONTROL | MOD_ALT | MOD_NOREPEAT),
+        ),
+    ),
 )
 
 HOTKEY_ACTIONS = {
@@ -225,6 +404,7 @@ ACTION_LABELS = {
     "stop": "停止",
     "record": "记录",
     "record_delay": "3秒后记录",
+    "run_script": "执行脚本",
 }
 
 
@@ -446,10 +626,13 @@ class AutoClickerApp:
 
         self.events: queue.Queue = queue.Queue()
         self.engine = ClickEngine(self.events.put)
+        self.script_engine = ScriptEngine(self.events.put)
         self.hotkeys = GlobalHotkeys(self.events.put)
         self._closing = False
         self._records: list[dict] = []
+        self._script_steps: list[dict] = []
         self._running = False
+        self._script_running = False
         self._last_live_color: str | None = None
         self._param_widgets: list[tk.Widget] = []
 
@@ -458,6 +641,7 @@ class AutoClickerApp:
         self._build_ui()
         self._load_config()
         self._load_samples()
+        self._load_script()
         self._start_live_preview()
         self._start_hotkeys()
         self.root.after(60, self._drain_events)
@@ -527,10 +711,11 @@ class AutoClickerApp:
         self.status_var = tk.StringVar(value="就绪")
         self.hotkey_var = tk.StringVar(value="正在注册热键…")
         self.hotkey_hint_var = tk.StringVar(
-            value="热键：F6 启动 | F7 停止 | F8 记录 | F9 3秒后记录"
+            value="热键：F6 启动 | F7 停止 | F8 记录 | F9 3秒后记录 | F12 脚本"
         )
         self.progress_var = tk.StringVar(value="等待启动")
         self.sample_count_var = tk.StringVar(value="已记录 0 个点")
+        self.script_count_var = tk.StringVar(value="脚本步骤 0")
 
     # ---- layout ----------------------------------------------------------
     def _build_ui(self) -> None:
@@ -703,7 +888,7 @@ class AutoClickerApp:
         right = ttk.Frame(body)
         right.grid(row=0, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
-        right.rowconfigure(1, weight=1)
+        right.rowconfigure(2, weight=1)
 
         live_card = ttk.LabelFrame(
             right, text="鼠标位置与颜色（实时）", padding=12
@@ -753,10 +938,91 @@ class AutoClickerApp:
             style="Muted.TLabel", wraplength=540, justify="left",
         ).grid(row=2, column=0, sticky="w", pady=(8, 0))
 
+        script_card = ttk.LabelFrame(
+            right,
+            text="脚本动作（按键 / 移动 / 拖拽 / 点击）",
+            padding=10,
+        )
+        script_card.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+        script_card.columnconfigure(0, weight=1)
+        script_card.rowconfigure(1, weight=1)
+
+        script_toolbar = ttk.Frame(script_card)
+        script_toolbar.grid(
+            row=0, column=0, columnspan=2, sticky="ew", pady=(0, 7)
+        )
+        ttk.Label(
+            script_toolbar, textvariable=self.script_count_var,
+            background="#ffffff", foreground="#334155",
+            font=(FONT, 10, "bold"),
+        ).pack(side="left")
+        script_btn_box = ttk.Frame(script_toolbar)
+        script_btn_box.pack(side="right")
+        for index, (label, command) in enumerate((
+            ("添加按键", self.add_key_step),
+            ("添加移动", self.add_move_step),
+            ("添加拖拽", self.add_drag_step),
+            ("添加点击", self.add_click_step),
+            ("删除", self.delete_script_step),
+            ("清空", self.clear_script),
+        )):
+            ttk.Button(
+                script_btn_box, text=label, command=command
+            ).grid(
+                row=index // 2, column=index % 2, padx=(5, 0), pady=1
+            )
+
+        script_columns = ("type", "params", "delay")
+        self.script_tree = ttk.Treeview(
+            script_card, columns=script_columns, show="headings",
+            height=4, selectmode="extended",
+        )
+        script_headings = {
+            "type": ("类型", 72), "params": ("参数", 410),
+            "delay": ("步后延迟", 90),
+        }
+        for key, (title, width) in script_headings.items():
+            self.script_tree.heading(key, text=title)
+            self.script_tree.column(
+                key, width=width,
+                anchor="w" if key != "delay" else "center",
+            )
+        self.script_tree.grid(row=1, column=0, sticky="nsew")
+        script_scroll = ttk.Scrollbar(
+            script_card, orient="vertical", command=self.script_tree.yview
+        )
+        script_scroll.grid(row=1, column=1, sticky="ns")
+        self.script_tree.configure(yscrollcommand=script_scroll.set)
+
+        script_actions = ttk.Frame(script_card)
+        script_actions.grid(row=2, column=0, columnspan=2, sticky="ew")
+        script_actions.columnconfigure(0, weight=1)
+        script_actions.columnconfigure(1, weight=1)
+        self.script_run_btn = tk.Button(
+            script_actions, text="▶  执行脚本", command=self.run_script,
+            bg="#2563eb", fg="white", activebackground="#1d4ed8",
+            activeforeground="white", relief="flat", bd=0,
+            font=(FONT, 11, "bold"), cursor="hand2", pady=6,
+        )
+        self.script_run_btn.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.script_stop_btn = tk.Button(
+            script_actions, text="■  停止脚本", command=self.stop_script,
+            bg="#e2e8f0", fg="#475569", activebackground="#cbd5e1",
+            activeforeground="#334155", relief="flat", bd=0,
+            font=(FONT, 11, "bold"), cursor="hand2", pady=6,
+            state="disabled",
+        )
+        self.script_stop_btn.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        ttk.Label(
+            script_card,
+            text="可执行全局热键：F12，冲突时为 Ctrl+Alt+E；步骤按顺序运行，每步后可设延迟。",
+            style="Muted.TLabel", wraplength=540, justify="left",
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
         samples = ttk.LabelFrame(
             right, text="已保存的鼠标位置与颜色", padding=10
         )
-        samples.grid(row=1, column=0, sticky="nsew", pady=(12, 0))
+        samples.grid(row=2, column=0, sticky="nsew", pady=(12, 0))
         samples.columnconfigure(0, weight=1)
         samples.rowconfigure(1, weight=1)
 
@@ -1011,6 +1277,240 @@ class AutoClickerApp:
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"打开文件夹失败：\n{exc}")
 
+    # ---- script UI and persistence --------------------------------------
+    def _script_step_values(self, step: dict) -> tuple:
+        kind = step["type"]
+        delay_ms = int(step.get("delay_ms", 100))
+        if kind == "key":
+            params = f"按 {step['key']}"
+        elif kind == "move":
+            params = (
+                f"{step['x1']},{step['y1']} -> "
+                f"{step['x2']},{step['y2']}（{step.get('duration_ms', 500)}ms）"
+            )
+        elif kind == "drag":
+            params = (
+                f"拖 {step['x1']},{step['y1']} -> "
+                f"{step['x2']},{step['y2']}（{step.get('duration_ms', 500)}ms）"
+            )
+        elif kind == "click":
+            params = (
+                f"点 ({step['x']},{step['y']}) "
+                f"{step.get('button', 'left')}/"
+                f"{step.get('click_type', 'single')}"
+            )
+        else:
+            params = kind
+        return kind, params, str(delay_ms)
+
+    def _insert_script_row(self, step: dict) -> None:
+        self.script_tree.insert("", "end", values=self._script_step_values(step))
+
+    def _update_script_count(self) -> None:
+        self.script_count_var.set(f"脚本步骤 {len(self._script_steps)}")
+
+    def _load_script(self) -> None:
+        if not SCRIPT_FILE.exists():
+            self._update_script_count()
+            return
+        try:
+            data = json.loads(SCRIPT_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, list):
+                return
+            for step in data:
+                if isinstance(step, dict) and step.get("type") in {
+                    "key", "move", "drag", "click"
+                }:
+                    self._script_steps.append(step)
+                    self._insert_script_row(step)
+        except (OSError, ValueError):
+            self.status_var.set("读取 script.json 失败，已忽略")
+        self._update_script_count()
+
+    def _save_script(self) -> None:
+        try:
+            SCRIPT_FILE.write_text(
+                json.dumps(self._script_steps, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"保存 script.json 失败：\n{exc}")
+
+    def add_key_step(self) -> None:
+        key = simpledialog.askstring(
+            APP_NAME, "按键名称（如 a、enter、F5）", parent=self.root
+        )
+        if key is None or not key.strip():
+            return
+        delay = simpledialog.askinteger(
+            APP_NAME, "步骤后延迟（毫秒，0~60000）",
+            initialvalue=200, parent=self.root,
+        )
+        if delay is None or not 0 <= delay <= 60000:
+            return
+        self._script_steps.append({
+            "type": "key", "key": key.strip(), "delay_ms": delay,
+        })
+        self._insert_script_row(self._script_steps[-1])
+        self._update_script_count()
+        self._save_script()
+
+    def _add_move_drag_step(self, kind: str) -> None:
+        current = get_cursor_pos() or (0, 0)
+        title = "添加移动" if kind == "move" else "添加拖拽"
+        x1 = simpledialog.askinteger(
+            APP_NAME, f"{title}：起始 X",
+            initialvalue=current[0], parent=self.root,
+        )
+        if x1 is None:
+            return
+        y1 = simpledialog.askinteger(
+            APP_NAME, f"{title}：起始 Y",
+            initialvalue=current[1], parent=self.root,
+        )
+        if y1 is None:
+            return
+        x2 = simpledialog.askinteger(
+            APP_NAME, f"{title}：结束 X", initialvalue=x1,
+            parent=self.root,
+        )
+        if x2 is None:
+            return
+        y2 = simpledialog.askinteger(
+            APP_NAME, f"{title}：结束 Y", initialvalue=y1,
+            parent=self.root,
+        )
+        if y2 is None:
+            return
+        duration = simpledialog.askinteger(
+            APP_NAME, "移动时长（毫秒，0~120000）",
+            initialvalue=500, parent=self.root,
+        )
+        if duration is None or not 0 <= duration <= 120000:
+            return
+        delay = simpledialog.askinteger(
+            APP_NAME, "步骤后延迟（毫秒，0~60000）",
+            initialvalue=200, parent=self.root,
+        )
+        if delay is None or not 0 <= delay <= 60000:
+            return
+        step = {
+            "type": kind, "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+            "duration_ms": duration, "delay_ms": delay,
+        }
+        if kind == "drag":
+            step["button"] = "left"
+        self._script_steps.append(step)
+        self._insert_script_row(step)
+        self._update_script_count()
+        self._save_script()
+
+    def add_move_step(self) -> None:
+        self._add_move_drag_step("move")
+
+    def add_drag_step(self) -> None:
+        self._add_move_drag_step("drag")
+
+    def add_click_step(self) -> None:
+        current = get_cursor_pos() or (0, 0)
+        x = simpledialog.askinteger(
+            APP_NAME, "点击位置 X", initialvalue=current[0],
+            parent=self.root,
+        )
+        if x is None:
+            return
+        y = simpledialog.askinteger(
+            APP_NAME, "点击位置 Y", initialvalue=current[1],
+            parent=self.root,
+        )
+        if y is None:
+            return
+        delay = simpledialog.askinteger(
+            APP_NAME, "步骤后延迟（毫秒，0~60000）",
+            initialvalue=200, parent=self.root,
+        )
+        if delay is None or not 0 <= delay <= 60000:
+            return
+        step = {
+            "type": "click", "x": x, "y": y,
+            "button": "left", "click_type": "single", "delay_ms": delay,
+        }
+        self._script_steps.append(step)
+        self._insert_script_row(step)
+        self._update_script_count()
+        self._save_script()
+
+    def _selected_script_indices(self) -> list[int]:
+        indices = []
+        for item in self.script_tree.selection():
+            try:
+                indices.append(int(self.script_tree.index(item)))
+            except (ValueError, tk.TclError):
+                pass
+        return sorted(set(indices), reverse=True)
+
+    def delete_script_step(self) -> None:
+        indices = self._selected_script_indices()
+        if not indices:
+            messagebox.showinfo(APP_NAME, "请先选中一个脚本步骤。")
+            return
+        for index in indices:
+            del self._script_steps[index]
+        self._rebuild_script_tree()
+        self._save_script()
+        self.status_var.set(f"已删除 {len(indices)} 个脚本步骤")
+
+    def clear_script(self) -> None:
+        if not self._script_steps:
+            return
+        if not messagebox.askyesno(APP_NAME, "清空全部脚本步骤？"):
+            return
+        self._script_steps.clear()
+        self._rebuild_script_tree()
+        self._save_script()
+        self.status_var.set("脚本步骤已清空")
+
+    def _rebuild_script_tree(self) -> None:
+        for item in self.script_tree.get_children():
+            self.script_tree.delete(item)
+        for step in self._script_steps:
+            self._insert_script_row(step)
+        self._update_script_count()
+
+    def _set_script_running_ui(self, running: bool) -> None:
+        self._script_running = running
+        if running:
+            self.script_run_btn.configure(state="disabled", bg="#93b4f5")
+            self.script_stop_btn.configure(
+                state="normal", bg="#dc2626", fg="white",
+                activebackground="#b91c1c", activeforeground="white",
+            )
+        else:
+            self.script_run_btn.configure(state="normal", bg="#2563eb")
+            self.script_stop_btn.configure(
+                state="disabled", bg="#e2e8f0", fg="#475569",
+                activebackground="#cbd5e1", activeforeground="#334155",
+            )
+
+    def run_script(self) -> None:
+        if self._script_running:
+            return
+        if not self._script_steps:
+            messagebox.showinfo(APP_NAME, "请先添加脚本步骤。")
+            return
+        self._save_script()
+        if self.script_engine.start(self._script_steps):
+            self._set_script_running_ui(True)
+            self.status_var.set("脚本执行中")
+        else:
+            self.status_var.set("脚本仍在运行，请先停止")
+
+    def stop_script(self) -> None:
+        if not self._script_running:
+            return
+        self.script_engine.stop()
+        self.status_var.set("正在停止脚本…")
+
     # ---- config ----------------------------------------------------------
     def _load_config(self) -> None:
         if not CONFIG_FILE.exists():
@@ -1170,6 +1670,8 @@ class AutoClickerApp:
                 self.record_current_point()
             elif event[1] == "record_delay":
                 self.record_after_delay()
+            elif event[1] == "run_script":
+                self.run_script()
         elif kind == "hotkey_status":
             self.hotkey_var.set(event[1])
             self._update_hotkey_hint()
@@ -1183,6 +1685,19 @@ class AutoClickerApp:
             count = event[1]
             self.progress_var.set(f"已点击 {count} 次")
             self.status_var.set(f"运行中 · 已点击 {count} 次")
+        elif kind == "script" and event[1] == "started":
+            self.progress_var.set(f"脚本共 {event[2]} 步")
+        elif kind == "script" and event[1] == "progress":
+            self.status_var.set(f"脚本执行中：第 {event[1]} 步")
+        elif kind == "script" and event[1] == "finished":
+            data = event[2]
+            self._set_script_running_ui(False)
+            self.progress_var.set(
+                f"{data['reason']} · 到第 {data['step']} 步"
+            )
+            self.status_var.set(
+                f"脚本{data['reason']}，已执行到第 {data['step']} 步"
+            )
         elif kind == "engine" and event[1] == "finished":
             data = event[2]
             self._set_running_ui(False)
@@ -1202,6 +1717,10 @@ class AutoClickerApp:
         self._save_config()
         try:
             self.engine.stop()
+        except Exception:
+            pass
+        try:
+            self.script_engine.stop()
         except Exception:
             pass
         try:
